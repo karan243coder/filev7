@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: filedrop-backend
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 4 --threads 4 --worker-class gthread --timeout 600 --keep-alive 75
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.0
+      # FRONTEND_URL ko Netlify deploy ke baad yahan set karo
+      # Example: https://your-site.netlify.app
+      - key: FRONTEND_URL
+        sync: false
+      # Video call ke liye TURN (alag network support) — values dashboard se lo
+      - key: TURN_URL
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false
