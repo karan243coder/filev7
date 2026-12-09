@@ -18,6 +18,7 @@ import base64
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from collections import defaultdict
+from urllib.parse import quote
 
 from flask import Flask, request, jsonify, send_file, send_from_directory, abort
 try:
@@ -61,20 +62,17 @@ app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024
 # ============================================================
 CALL_ROOMS = {}                    # room_id -> {"created": ts, "peers": {}, "msgs": []}
 CALL_LOCK = threading.Lock()
-CALL_TTL = 2 * 60 * 60             # 2 hours
+CALL_TTL = 20 * 60                 # room idle 20 min -> destroyed
 CALL_MSG_LIMIT = 300               # per room message buffer
 
 
+# Only 1 and 2 minutes. Short windows = minimum server load + near-zero
+# window for anyone to find a link.
 ALLOWED_EXPIRY = {
-    "300": 300,            # 5 minutes  (fast, auto-delete)
-    "600": 600,            # 10 minutes (fast, auto-delete)
-    "1800": 1800,          # 30 minutes
-    "3600": 3600,          # 1 hour
-    "86400": 86400,        # 24 hours
-    "604800": 604800,      # 7 days
-    "2592000": 2592000,    # 30 days
+    "60": 60,              # 1 minute
+    "120": 120,            # 2 minutes
 }
-DEFAULT_EXPIRY = os.environ.get("DEFAULT_EXPIRY", "600")  # 10 min default
+DEFAULT_EXPIRY = os.environ.get("DEFAULT_EXPIRY", "60")   # 1 min default
 
 
 def generate_code(length=8):
@@ -122,12 +120,56 @@ def delete_code(code):
 
 def cleanup_expired():
     if not UPLOAD_DIR.exists():
-        return
+        return 0
+    removed = 0
     for folder in UPLOAD_DIR.iterdir():
-        if folder.is_dir():
-            meta = load_meta(folder.name)
-            if meta and is_expired(meta):
-                delete_code(folder.name)
+        try:
+            if folder.is_dir():
+                meta = load_meta(folder.name)
+                if meta and is_expired(meta):
+                    delete_code(folder.name)
+                    removed += 1
+            elif folder.is_file() and folder.name.endswith(".tmp"):
+                # stale partial upload
+                if time.time() - folder.stat().st_mtime > 3600:
+                    folder.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return removed
+
+
+def purge_upload_dir():
+    """Wipe the whole uploads dir (server restart = nothing survives)."""
+    import shutil
+    if UPLOAD_DIR.exists():
+        for item in UPLOAD_DIR.iterdir():
+            try:
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+                else:
+                    item.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+# Janitor: expired data ko har 20 second me hard-delete karo,
+# chahe koi user site par aaye ya na aaye.
+def _janitor_loop():
+    while True:
+        try:
+            cleanup_expired()
+        except Exception:
+            pass
+        time.sleep(20)
+
+
+# boot par bhi ek baar saaf karo (restart se pehle ka kachra turant jaaye)
+try:
+    cleanup_expired()
+except Exception:
+    pass
+
+threading.Thread(target=_janitor_loop, daemon=True, name="filedrop-janitor").start()
 
 
 @app.route("/")
@@ -142,6 +184,56 @@ def download_page(code):
     if STATIC_EXISTS:
         return send_from_directory(str(STATIC_DIR), "download.html")
     return jsonify({"error": "Frontend is on Netlify. Use FRONTEND_URL/d/" + code})
+
+
+
+# ---------------- Metered Open Relay (free TURN, 20 GB/month) ----------------
+# Render par 2 env vars chahiye: METERED_DOMAIN + METERED_API_KEY
+# (dashboard.metered.ca -> TURN Server & SFU -> Credentials)
+# Ye short-lived credentials deta hai, isliye browser me kuch hardcode nahi.
+_METERED_CACHE = {"ts": 0, "servers": []}
+
+
+def _metered_servers():
+    """Metered Open Relay se short-lived TURN credentials.
+
+    Render par 2 env var:
+        METERED_DOMAIN   = aapka-domain.metered.live   (Developers page se)
+        METERED_API_KEY  = credential ka API key        (Get credential -> Show API Key)
+    """
+    key = os.environ.get("METERED_API_KEY", "").strip()
+    if not key:
+        return []
+    domain = os.environ.get("METERED_DOMAIN", "").strip()
+    domain = domain.replace("https://", "").replace("http://", "").strip("/")
+    if not domain:
+        return []
+
+    now = time.time()
+    if now - _METERED_CACHE["ts"] < 300 and _METERED_CACHE["servers"]:
+        return _METERED_CACHE["servers"]
+
+    import urllib.request
+    url = f"https://{domain}/api/v1/turn/credentials?apiKey=" + key
+    try:
+        with urllib.request.urlopen(url, timeout=6) as r:
+            data = json.loads(r.read().decode())
+        servers = []
+        for x in (data or []):
+            urls = x.get("urls") or x.get("url")
+            if not urls:
+                continue
+            entry = {"urls": urls if isinstance(urls, list) else [urls]}
+            if x.get("username"):
+                entry["username"] = x["username"]
+                entry["credential"] = x.get("credential", "")
+            servers.append(entry)
+        if servers:
+            _METERED_CACHE["ts"] = now
+            _METERED_CACHE["servers"] = servers
+        return servers
+    except Exception:
+        return []
 
 
 # ---------------- ICE (STUN / TURN) ----------------
@@ -177,8 +269,27 @@ def call_ice():
         urls = [u.strip() for u in turn_url.split(",") if u.strip()]
         servers.append({"urls": urls, "username": turn_user, "credential": turn_pass})
 
+    # Metered API key ho to usse dynamic TURN credentials lo
+    if len(servers) <= 2:
+        for extra in _metered_servers():
+            servers.append(extra)
+
+    # TURN ke saath UDP ki jagah TCP/TLS 443 bhi chahiye — Jio/Airtel jaise
+    # CGNAT networks par UDP block ho sakta hai.
     has_turn = len(servers) > 2
-    return jsonify({"iceServers": servers, "turn": has_turn})
+
+    # Relay-only mode (default ON when a TURN server is configured):
+    # koi bhi 3rd party / random peer seedha connect hi nahi kar sakta,
+    # saara media hamare apne relay se guzarta hai.
+    forced = os.environ.get("FORCE_RELAY", "").strip().lower()
+    if forced in ("1", "true", "yes"):
+        relay_only = True
+    elif forced in ("0", "false", "no"):
+        relay_only = False
+    else:
+        relay_only = has_turn
+
+    return jsonify({"iceServers": servers, "turn": has_turn, "relayOnly": relay_only})
 
 
 # ---------------- CALL ROUTES ----------------
@@ -209,17 +320,46 @@ def call_new():
     return jsonify({"room": room_id}), 201
 
 
+PEER_STALE = 45      # seconds without poll = peer considered gone
+CALL_MAX_PEERS = 2   # never more than 2 people, ever
+
+
+def _peer_alive(room, role):
+    p = room["peers"].get(role)
+    return bool(p) and (time.time() - p.get("last_seen", 0) < PEER_STALE)
+
+
 @app.route("/api/call/<room_id>/join", methods=["POST"])
 def call_join(room_id):
-    """Dusra banda room join karta hai (guest role)."""
+    """Dusra banda room join karta hai (guest role).
+
+    Room me sirf 2 seats hain. Teesra banda kabhi andar nahi aa sakta.
+    Sender apna role de sakta hai (host refresh hone par wahi seat wapas).
+    """
+    body = request.get_json(silent=True) or {}
+    want = body.get("role")
     room = _call_room(room_id)
+
     with CALL_LOCK:
-        if "guest" in room["peers"] and time.time() - room["peers"]["guest"]["last_seen"] > 120:
-            room["peers"].pop("guest", None)
-        if "guest" in room["peers"]:
-            return jsonify({"ok": True, "role": "guest", "taken": True, "peers": list(room["peers"])})
+        # dead seats hatao
+        for r in ("host", "guest"):
+            if r in room["peers"] and not _peer_alive(room, r):
+                room["peers"].pop(r, None)
+
+        # host apni hi seat wapas le raha hai (page refresh / tab reload)
+        if want == "host":
+            room["peers"]["host"] = {"joined": time.time(), "last_seen": time.time()}
+            return jsonify({"ok": True, "role": "host", "taken": False,
+                            "peers": list(room["peers"])})
+
+        # guest seat: agar kisi zinda banda baitha hai to mana kar do
+        if _peer_alive(room, "guest"):
+            return jsonify({"ok": False, "error": "call_full",
+                            "message": "This call already has two people."}), 409
+
         room["peers"]["guest"] = {"joined": time.time(), "last_seen": time.time()}
-    return jsonify({"ok": True, "role": "guest", "taken": False, "peers": list(room["peers"])})
+        return jsonify({"ok": True, "role": "guest", "taken": False,
+                        "peers": list(room["peers"])})
 
 
 @app.route("/api/call/<room_id>/poll")
@@ -323,7 +463,7 @@ def upload():
         return jsonify({"error": "No files selected."}), 400
 
     expiry_key = request.form.get("expiry", "604800")
-    expiry_seconds = ALLOWED_EXPIRY.get(expiry_key, ALLOWED_EXPIRY.get(DEFAULT_EXPIRY, 600))
+    expiry_seconds = ALLOWED_EXPIRY.get(expiry_key, ALLOWED_EXPIRY.get(DEFAULT_EXPIRY, 60))
 
     # Generate unique code
     for _ in range(10):
@@ -448,6 +588,84 @@ def download_all(code):
         download_name=f"FileDrop_{code}.zip",
         mimetype="application/zip",
     )
+
+
+@app.route("/api/download/<code>/<int:file_index>/<filename>")
+def download_single_named(code, file_index, filename):
+    """Same as below, but URL me asli filename hota hai — isse browser
+    file ko 'photo.jpg' naam se save karta hai, 'photo.jpg (1)' jaisa nahi."""
+    return _send_single(code, file_index, force_download=True)
+
+
+def _send_single(code, file_index, force_download=True):
+    meta = load_meta(code)
+    if not meta:
+        return jsonify({"error": "Not found."}), 404
+    if is_expired(meta):
+        delete_code(code)
+        return jsonify({"error": "Expired."}), 404
+
+    target = None
+    for x in meta["files"]:
+        if x["index"] == file_index:
+            target = x
+            break
+    if not target:
+        return jsonify({"error": "File not found."}), 404
+
+    src = UPLOAD_DIR / code / target["stored_name"]
+    if not src.exists():
+        return jsonify({"error": "File missing."}), 404
+
+    return send_file(
+        str(src),
+        as_attachment=force_download,
+        download_name=target["name"],
+        mimetype=target.get("content_type") or "application/octet-stream",
+    )
+
+
+# ------------------------------------------------------------
+# DOWNLOAD ALL — originals, one click (no ZIP)
+# Ek hi click par saari files apne asli naam + original quality me
+# download ho jaati hain. Browser ek-ek karke save karta hai.
+# ------------------------------------------------------------
+@app.route("/api/manifest/<code>")
+def download_manifest(code):
+    meta = load_meta(code)
+    if not meta:
+        return jsonify({"error": "Not found."}), 404
+    if is_expired(meta):
+        delete_code(code)
+        return jsonify({"error": "Expired."}), 404
+
+    files = []
+    for x in meta["files"]:
+        # URL me filename — browser isi naam se save karta hai
+        safe_name = quote(x["name"], safe="")
+        files.append({
+            "name": x["name"],
+            "index": x["index"],
+            "size": x.get("size", 0),
+            "url": f"/api/download/{code}/{x['index']}/{safe_name}",
+        })
+    return jsonify({
+        "code": code,
+        "count": len(files),
+        "total_size": meta.get("total_size", 0),
+        "expires_at": meta.get("expires_at"),
+        "files": files,
+    })
+
+
+@app.route("/api/download/<code>/<file_index>")
+def download_single_legacy(code, file_index):
+    """Purana URL shape bhi chalta rahe (backward compatible)."""
+    try:
+        idx = int(file_index)
+    except ValueError:
+        return jsonify({"error": "File not found."}), 404
+    return _send_single(code, idx, force_download=True)
 
 
 @app.route("/api/download/<code>/<int:file_index>")
